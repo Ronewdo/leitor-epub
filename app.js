@@ -1,4 +1,4 @@
-import './foliate-js/view.js'
+import './view.js'
 
 const fileInput = document.getElementById('file-input')
 const bookTitle = document.getElementById('book-title')
