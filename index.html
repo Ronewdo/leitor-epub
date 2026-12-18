@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Leitor EPUB</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <label class="btn" for="file-input">Abrir EPUB</label>
+      <input id="file-input" type="file" accept=".epub,application/epub+zip,.mobi,.azw3,.fb2,.cbz" hidden>
+      <span id="book-title" class="book-title">Nenhum livro aberto</span>
+    </div>
+    <div class="topbar-right">
+      <button id="layout-btn" class="btn btn-secondary" type="button" disabled>Modo: 2 páginas</button>
+    </div>
+  </header>
+
+  <main class="reader-area">
+    <div id="welcome" class="welcome">
+      <p>Clique em <strong>Abrir EPUB</strong> para escolher um arquivo do seu aparelho.</p>
+    </div>
+    <div id="viewer-container" class="viewer-container"></div>
+    <button id="prev-btn" class="nav-zone nav-prev" type="button" aria-label="Página anterior" hidden>&#8249;</button>
+    <button id="next-btn" class="nav-zone nav-next" type="button" aria-label="Próxima página" hidden>&#8250;</button>
+  </main>
+
+  <footer class="bottombar">
+    <span id="chapter-label"></span>
+    <span id="progress-label"></span>
+  </footer>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
