@@ -4,6 +4,7 @@ const DB_NAME = 'leitor-epub-db'
 const DB_VERSION = 1
 const SETTINGS_KEY = 'leitor-epub-settings'
 const LAST_BOOK_KEY = 'leitor-epub-last-book'
+const SYNC_CONFIG_KEY = 'leitor-epub-sync-config'
 
 const THEMES = {
   light: { scheme: 'light', bg: '#ffffff', fg: '#1f2328', link: '#1a56b0' },
@@ -37,7 +38,12 @@ const viewerContainer = document.getElementById('viewer-container')
 const prevBtn = document.getElementById('prev-btn')
 const nextBtn = document.getElementById('next-btn')
 const chapterLabel = document.getElementById('chapter-label')
+const syncStatusEl = document.getElementById('sync-status')
 const progressLabel = document.getElementById('progress-label')
+
+const syncToast = document.getElementById('sync-toast')
+const syncToastText = document.getElementById('sync-toast-text')
+const syncToastBtn = document.getElementById('sync-toast-btn')
 
 const backdrop = document.getElementById('backdrop')
 const tocDrawer = document.getElementById('toc-drawer')
@@ -45,8 +51,17 @@ const tocCloseBtn = document.getElementById('toc-close-btn')
 const tocList = document.getElementById('toc-list')
 
 const libraryModal = document.getElementById('library-modal')
+const syncBtn = document.getElementById('sync-btn')
+const driveConfigBtn = document.getElementById('drive-config-btn')
 const libraryCloseBtn = document.getElementById('library-close-btn')
+const driveConfigPanel = document.getElementById('drive-config-panel')
+const driveUrlInput = document.getElementById('drive-url-input')
+const driveTokenInput = document.getElementById('drive-token-input')
+const driveSaveBtn = document.getElementById('drive-save-btn')
+const driveDisconnectBtn = document.getElementById('drive-disconnect-btn')
+const driveConfigStatus = document.getElementById('drive-config-status')
 const libraryList = document.getElementById('library-list')
+const libraryNote = document.getElementById('library-note')
 
 const settingsPanel = document.getElementById('settings-panel')
 const fontDecBtn = document.getElementById('font-dec-btn')
@@ -63,6 +78,18 @@ let currentTocHref = null
 let bookReady = false
 let dbPromise = null
 let settings = loadSettings()
+let syncConfig = loadSyncConfig()
+
+let remoteFiles = []
+let remoteProgressMap = new Map()
+let isSyncing = false
+let isDownloading = false
+let allowAutoJump = false
+let isApplyingRemote = false
+let pushTimer = null
+let pendingPushMeta = null
+let toastTimer = null
+let toastAction = null
 
 // ---------- Preferências (localStorage) ----------
 function loadSettings() {
@@ -75,10 +102,26 @@ function loadSettings() {
 }
 
 function saveSettings() {
-  try {
-    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings))
-  } catch {}
+  try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)) } catch {}
 }
+
+function loadSyncConfig() {
+  try {
+    const raw = localStorage.getItem(SYNC_CONFIG_KEY)
+    if (!raw) return { url: '', token: '' }
+    const parsed = JSON.parse(raw)
+    return { url: String(parsed.url || '').trim(), token: String(parsed.token || '').trim() }
+  } catch {
+    return { url: '', token: '' }
+  }
+}
+
+function saveSyncConfig() {
+  try { localStorage.setItem(SYNC_CONFIG_KEY, JSON.stringify(syncConfig)) } catch {}
+  updateDriveUI()
+}
+
+const isDriveConfigured = () => Boolean(syncConfig.url && syncConfig.token)
 
 function getLastBookId() {
   try { return localStorage.getItem(LAST_BOOK_KEY) } catch { return null }
@@ -120,20 +163,17 @@ function idbRequest(req) {
 
 async function dbGet(storeName, key) {
   const db = await openDB()
-  const tx = db.transaction(storeName, 'readonly')
-  return idbRequest(tx.objectStore(storeName).get(key))
+  return idbRequest(db.transaction(storeName, 'readonly').objectStore(storeName).get(key))
 }
 
 async function dbGetAll(storeName) {
   const db = await openDB()
-  const tx = db.transaction(storeName, 'readonly')
-  return idbRequest(tx.objectStore(storeName).getAll())
+  return idbRequest(db.transaction(storeName, 'readonly').objectStore(storeName).getAll())
 }
 
 async function dbPut(storeName, value) {
   const db = await openDB()
-  const tx = db.transaction(storeName, 'readwrite')
-  return idbRequest(tx.objectStore(storeName).put(value))
+  return idbRequest(db.transaction(storeName, 'readwrite').objectStore(storeName).put(value))
 }
 
 async function dbDeleteBook(id) {
@@ -163,6 +203,301 @@ const formatAuthor = x => {
 }
 
 const makeBookId = file => `${file.name}__${file.size}`
+
+function guessMimeType(fileName, fallback) {
+  const lower = String(fileName || '').toLowerCase()
+  if (lower.endsWith('.epub')) return 'application/epub+zip'
+  if (lower.endsWith('.fb2')) return 'application/x-fictionbook+xml'
+  if (lower.endsWith('.cbz')) return 'application/vnd.comicbook+zip'
+  if (fallback && fallback !== 'application/octet-stream') return fallback
+  return 'application/octet-stream'
+}
+
+function base64ToArrayBuffer(base64) {
+  const binary = atob(base64)
+  const len = binary.length
+  const bytes = new Uint8Array(len)
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binary.charCodeAt(i)
+  }
+  return bytes.buffer
+}
+
+function formatSize(bytes) {
+  if (!bytes) return ''
+  const mb = bytes / (1024 * 1024)
+  return mb >= 1 ? `${mb.toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`
+}
+
+function setSyncStatus(text) {
+  syncStatusEl.textContent = text || ''
+}
+
+function showToast(text, buttonLabel = '', onAction = null, durationMs = 4500) {
+  clearTimeout(toastTimer)
+  syncToastText.textContent = text
+  toastAction = onAction
+  if (buttonLabel && onAction) {
+    syncToastBtn.textContent = buttonLabel
+    syncToastBtn.hidden = false
+  } else {
+    syncToastBtn.hidden = true
+  }
+  syncToast.hidden = false
+  if (durationMs > 0) {
+    toastTimer = setTimeout(() => {
+      syncToast.hidden = true
+      toastAction = null
+    }, durationMs)
+  }
+}
+
+function hideToast() {
+  clearTimeout(toastTimer)
+  syncToast.hidden = true
+  toastAction = null
+}
+
+// ---------- API Google Drive (Apps Script) ----------
+function updateDriveUI() {
+  const configured = isDriveConfigured()
+  syncBtn.hidden = !configured
+  driveDisconnectBtn.hidden = !configured
+  driveConfigBtn.textContent = configured ? 'Drive ✓' : 'Drive'
+  libraryNote.textContent = configured
+    ? 'Google Drive conectado. Livros baixados ficam disponíveis offline.'
+    : 'Os livros ficam salvos apenas neste navegador. Clique em Drive para sincronizar.'
+}
+
+function setDriveStatus(text, isError = false) {
+  driveConfigStatus.textContent = text || ''
+  driveConfigStatus.classList.toggle('error', isError)
+}
+
+async function driveApi(payload, { keepalive = false } = {}) {
+  if (!isDriveConfigured()) {
+    throw new Error('Google Drive não configurado.')
+  }
+  const res = await fetch(syncConfig.url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify({ ...payload, token: syncConfig.token }),
+    redirect: 'follow',
+    keepalive,
+  })
+  if (!res.ok) {
+    throw new Error(`Erro HTTP ${res.status} ao comunicar com o Apps Script.`)
+  }
+  const data = await res.json()
+  if (!data || !data.ok) {
+    throw new Error(data?.error || 'Resposta inválida do Apps Script.')
+  }
+  return data
+}
+
+async function pushProgressNow(meta, { keepalive = false } = {}) {
+  if (!isDriveConfigured() || !meta?.id || !meta?.lastCfi) return
+  try {
+    setSyncStatus('Salvando…')
+    const data = await driveApi({
+      action: 'saveProgress',
+      progress: {
+        id: meta.id,
+        driveId: meta.driveId || '',
+        fileName: meta.fileName || '',
+        title: meta.title || '',
+        author: meta.author || '',
+        lastCfi: meta.lastCfi,
+        fraction: meta.fraction || 0,
+        chapter: meta.chapter || '',
+        updatedAt: meta.updatedAt || Date.now(),
+      },
+    }, { keepalive })
+
+    if (data.record) {
+      remoteProgressMap.set(data.record.id, data.record)
+    }
+    setSyncStatus('Nuvem OK')
+  } catch (err) {
+    console.warn('Falha ao salvar progresso na nuvem:', err)
+    setSyncStatus('Offline')
+  }
+}
+
+function scheduleCloudPush(meta) {
+  if (!isDriveConfigured()) return
+  pendingPushMeta = { ...meta }
+  clearTimeout(pushTimer)
+  pushTimer = setTimeout(() => {
+    const toSend = pendingPushMeta
+    pendingPushMeta = null
+    if (toSend) pushProgressNow(toSend)
+  }, 2500)
+}
+
+function flushPendingPush(keepalive = false) {
+  if (!pendingPushMeta) return
+  clearTimeout(pushTimer)
+  const toSend = pendingPushMeta
+  pendingPushMeta = null
+  pushProgressNow(toSend, { keepalive })
+}
+
+async function applyRemoteLocation(id, remote) {
+  const local = await dbGet('meta', id)
+  if (!local || !remote?.lastCfi) return
+  local.lastCfi = remote.lastCfi
+  local.fraction = remote.fraction || 0
+  local.chapter = remote.chapter || ''
+  local.updatedAt = remote.updatedAt
+  if (remote.driveId && !local.driveId) local.driveId = remote.driveId
+  await dbPut('meta', local)
+
+  if (view && currentBookId === id) {
+    isApplyingRemote = true
+    try {
+      await view.goTo(remote.lastCfi)
+      showToast(`Sincronizado (${Math.round((remote.fraction || 0) * 100)}%)`)
+    } catch (err) {
+      console.warn('Erro ao pular para posição sincronizada:', err)
+    } finally {
+      setTimeout(() => { isApplyingRemote = false }, 700)
+    }
+  }
+}
+
+async function reconcileCurrentBookProgress() {
+  if (!currentBookId || !bookReady) return
+  const remote = remoteProgressMap.get(currentBookId)
+  const local = await dbGet('meta', currentBookId)
+  if (!local) return
+
+  const localTs = Number(local.updatedAt) || 0
+  const remoteTs = Number(remote?.updatedAt) || 0
+
+  if (remote?.lastCfi && remoteTs > localTs + 2000 && remote.lastCfi !== local.lastCfi) {
+    if (allowAutoJump) {
+      await applyRemoteLocation(currentBookId, remote)
+    } else {
+      const pct = Math.round((remote.fraction || 0) * 100)
+      showToast(
+        `Outro aparelho parou em ${pct}%`,
+        'Ir',
+        () => {
+          hideToast()
+          applyRemoteLocation(currentBookId, remote)
+        },
+        10000
+      )
+    }
+  } else if (local.lastCfi && localTs > remoteTs + 2000) {
+    await pushProgressNow(local)
+  }
+}
+
+async function syncWithDrive({ silent = false } = {}) {
+  if (!isDriveConfigured() || isSyncing) return
+  isSyncing = true
+  syncBtn.disabled = true
+  if (!silent) setDriveStatus('Sincronizando com o Google Drive…')
+  setSyncStatus('Sincronizando…')
+
+  try {
+    const data = await driveApi({ action: 'list' })
+    remoteFiles = Array.isArray(data.files) ? data.files : []
+    remoteProgressMap = new Map()
+    for (const p of (data.progress || [])) {
+      if (p?.id) remoteProgressMap.set(p.id, p)
+    }
+
+    // Associa driveId em livros locais já existentes
+    const localItems = await dbGetAll('meta')
+    const remoteById = new Map(remoteFiles.map(f => [f.id, f]))
+    for (const item of localItems) {
+      const rFile = remoteById.get(item.id)
+      if (rFile && item.driveId !== rFile.driveId) {
+        item.driveId = rFile.driveId
+        await dbPut('meta', item)
+      }
+    }
+
+    setSyncStatus('Nuvem OK')
+    if (!silent) {
+      setDriveStatus(`Conectado (${data.folderName || 'Drive'}) • ${remoteFiles.length} arquivo(s)`)
+    }
+
+    await reconcileCurrentBookProgress()
+    if (!libraryModal.hidden) await renderLibrary()
+  } catch (err) {
+    console.warn('Falha ao sincronizar com Drive:', err)
+    setSyncStatus('Offline')
+    if (!silent) setDriveStatus(err.message || 'Falha ao conectar.', true)
+  } finally {
+    isSyncing = false
+    syncBtn.disabled = false
+  }
+}
+
+async function downloadAndOpenDriveBook(entry) {
+  if (isDownloading) return
+  isDownloading = true
+  closeOverlays()
+  showToast(`Baixando "${entry.title || entry.fileName}"…`, '', null, 0)
+
+  try {
+    const data = await driveApi({ action: 'download', driveId: entry.driveId })
+    const buffer = base64ToArrayBuffer(data.base64)
+    const mimeType = guessMimeType(data.fileName, data.mimeType)
+    const file = new File([buffer], data.fileName, { type: mimeType })
+    const id = `${data.fileName}__${data.size}`
+
+    const existingLocal = await dbGet('meta', id)
+    const remoteProg = remoteProgressMap.get(id)
+
+    let chosenMeta = existingLocal || {
+      id,
+      driveId: data.driveId,
+      title: remoteProg?.title || data.fileName,
+      author: remoteProg?.author || '',
+      fileName: data.fileName,
+      size: data.size,
+      lastCfi: null,
+      fraction: 0,
+      chapter: '',
+      updatedAt: 0,
+      lastOpenedAt: Date.now(),
+    }
+
+    if (remoteProg?.lastCfi && (Number(remoteProg.updatedAt) || 0) > (Number(chosenMeta.updatedAt) || 0)) {
+      chosenMeta = {
+        ...chosenMeta,
+        driveId: data.driveId,
+        lastCfi: remoteProg.lastCfi,
+        fraction: remoteProg.fraction || 0,
+        chapter: remoteProg.chapter || '',
+        updatedAt: remoteProg.updatedAt,
+      }
+    } else {
+      chosenMeta.driveId = data.driveId
+    }
+
+    await dbPut('files', { id, fileName: data.fileName, type: mimeType, data: buffer })
+    chosenMeta.lastOpenedAt = Date.now()
+    await dbPut('meta', chosenMeta)
+
+    hideToast()
+    const { title, author } = await mountBook(file, id, chosenMeta)
+    chosenMeta.title = title
+    chosenMeta.author = author
+    await dbPut('meta', chosenMeta)
+  } catch (err) {
+    console.error(err)
+    hideToast()
+    alert(`Erro ao baixar do Google Drive: ${err.message || err}`)
+  } finally {
+    isDownloading = false
+  }
+}
 
 // ---------- Aparência e layout ----------
 function buildReaderStyles() {
@@ -266,6 +601,8 @@ function renderToc() {
       btn.textContent = item.label?.trim() || 'Capítulo'
       btn.addEventListener('click', () => {
         if (item.href && view) {
+          allowAutoJump = false
+          isApplyingRemote = false
           view.goTo(item.href)
           closeOverlays()
         }
@@ -278,15 +615,57 @@ function renderToc() {
   addItems(toc, 0)
 }
 
-// ---------- Biblioteca ----------
+// ---------- Biblioteca (Local + Google Drive) ----------
 async function renderLibrary() {
   libraryList.innerHTML = ''
-  const items = (await dbGetAll('meta')).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+  const localItems = await dbGetAll('meta')
+  const merged = new Map()
+
+  for (const item of localItems) {
+    const remoteProg = remoteProgressMap.get(item.id)
+    const bestFraction = (remoteProg && (remoteProg.updatedAt || 0) > (item.updatedAt || 0))
+      ? (remoteProg.fraction || 0)
+      : (item.fraction || 0)
+    const bestUpdated = Math.max(Number(item.updatedAt) || 0, Number(remoteProg?.updatedAt) || 0)
+    merged.set(item.id, {
+      ...item,
+      isLocal: true,
+      isRemote: false,
+      fraction: bestFraction,
+      sortTime: Math.max(Number(item.lastOpenedAt) || 0, bestUpdated),
+    })
+  }
+
+  for (const rf of remoteFiles) {
+    const remoteProg = remoteProgressMap.get(rf.id)
+    if (merged.has(rf.id)) {
+      const existing = merged.get(rf.id)
+      existing.isRemote = true
+      existing.driveId = rf.driveId
+    } else {
+      merged.set(rf.id, {
+        id: rf.id,
+        driveId: rf.driveId,
+        fileName: rf.fileName,
+        size: rf.size,
+        title: remoteProg?.title || rf.fileName,
+        author: remoteProg?.author || '',
+        fraction: remoteProg?.fraction || 0,
+        isLocal: false,
+        isRemote: true,
+        sortTime: Math.max(Number(remoteProg?.updatedAt) || 0, Number(rf.modifiedAt) || 0),
+      })
+    }
+  }
+
+  const items = Array.from(merged.values()).sort((a, b) => (b.sortTime || 0) - (a.sortTime || 0))
 
   if (!items.length) {
     const empty = document.createElement('p')
     empty.className = 'empty-msg'
-    empty.textContent = 'Nenhum livro salvo neste aparelho ainda.'
+    empty.textContent = isDriveConfigured()
+      ? 'Nenhum livro encontrado. Coloque arquivos EPUB na sua pasta do Drive ou clique em + Local.'
+      : 'Nenhum livro salvo neste aparelho ainda.'
     libraryList.appendChild(empty)
     return
   }
@@ -304,32 +683,60 @@ async function renderLibrary() {
     titleEl.className = 'library-title'
     titleEl.textContent = item.title || item.fileName
 
+    const metaEl = document.createElement('div')
+    metaEl.className = 'library-meta'
+
+    const badge = document.createElement('span')
+    badge.className = `badge ${item.isLocal ? 'badge-local' : 'badge-cloud'}`
+    badge.textContent = item.isLocal ? (item.isRemote ? 'Salvo • Drive' : 'Salvo') : 'Na nuvem'
+    metaEl.appendChild(badge)
+
     const pct = Math.round((item.fraction || 0) * 100)
     const parts = []
     if (item.author) parts.push(item.author)
-    parts.push(`${pct}% lido`)
-    const metaEl = document.createElement('div')
-    metaEl.className = 'library-meta'
-    metaEl.textContent = parts.join(' • ')
+    if (item.isLocal || pct > 0) parts.push(`${pct}% lido`)
+    else if (item.size) parts.push(formatSize(item.size))
+
+    const textSpan = document.createElement('span')
+    textSpan.textContent = parts.join(' • ')
+    metaEl.appendChild(textSpan)
 
     infoBtn.append(titleEl, metaEl)
     infoBtn.addEventListener('click', () => {
-      closeOverlays()
-      if (item.id !== currentBookId) openStoredBook(item.id)
+      if (item.isLocal) {
+        closeOverlays()
+        if (item.id !== currentBookId) openStoredBook(item.id)
+      } else {
+        downloadAndOpenDriveBook(item)
+      }
     })
 
-    const delBtn = document.createElement('button')
-    delBtn.type = 'button'
-    delBtn.className = 'btn btn-danger btn-sm'
-    delBtn.textContent = 'Excluir'
-    delBtn.addEventListener('click', async () => {
-      if (!confirm(`Remover "${item.title || item.fileName}" da biblioteca?`)) return
-      await dbDeleteBook(item.id)
-      if (item.id === currentBookId) resetReader()
-      await renderLibrary()
-    })
+    card.appendChild(infoBtn)
 
-    card.append(infoBtn, delBtn)
+    if (item.isLocal) {
+      const delBtn = document.createElement('button')
+      delBtn.type = 'button'
+      delBtn.className = 'btn btn-danger btn-sm'
+      delBtn.textContent = 'Remover'
+      delBtn.addEventListener('click', async () => {
+        const msg = item.isRemote
+          ? `Remover a cópia local de "${item.title || item.fileName}"? O arquivo continuará no seu Google Drive.`
+          : `Remover "${item.title || item.fileName}" deste aparelho?`
+        if (!confirm(msg)) return
+        await dbDeleteBook(item.id)
+        if (item.id === currentBookId) resetReader()
+        await renderLibrary()
+      })
+      card.appendChild(delBtn)
+    } else {
+      const dlBtn = document.createElement('button')
+      dlBtn.type = 'button'
+      dlBtn.className = 'btn btn-secondary btn-sm'
+      dlBtn.textContent = 'Baixar'
+      dlBtn.addEventListener('click', () => downloadAndOpenDriveBook(item))
+      card.appendChild(dlBtn)
+    }
+
     libraryList.appendChild(card)
   }
 }
@@ -337,6 +744,11 @@ async function renderLibrary() {
 // ---------- Leitor ----------
 function resetReader() {
   bookReady = false
+  allowAutoJump = false
+  isApplyingRemote = false
+  pendingPushMeta = null
+  clearTimeout(pushTimer)
+  hideToast()
   if (view) {
     try { view.close() } catch {}
     view.remove()
@@ -356,6 +768,18 @@ function resetReader() {
   layoutBtn.disabled = true
 }
 
+const goPrev = () => {
+  allowAutoJump = false
+  isApplyingRemote = false
+  view?.goLeft()
+}
+
+const goNext = () => {
+  allowAutoJump = false
+  isApplyingRemote = false
+  view?.goRight()
+}
+
 const handleKeydown = e => {
   if (e.key === 'Escape') {
     closeOverlays()
@@ -364,10 +788,10 @@ const handleKeydown = e => {
   if (!view || !backdrop.hidden) return
   if (e.target.tagName === 'BUTTON' || e.target.tagName === 'INPUT') return
   if (e.key === 'ArrowLeft') {
-    view.goLeft()
+    goPrev()
   } else if (e.key === 'ArrowRight' || e.key === ' ') {
     e.preventDefault()
-    view.goRight()
+    goNext()
   }
 }
 
@@ -392,8 +816,8 @@ function attachDocEvents(doc) {
     const dt = Date.now() - startTime
     const selected = doc.getSelection?.()?.toString()
     if (!selected && dt < 500 && Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.5) {
-      if (dx < 0) view.goRight()
-      else view.goLeft()
+      if (dx < 0) goNext()
+      else goPrev()
     }
   }, { passive: true })
 }
@@ -401,15 +825,22 @@ function attachDocEvents(doc) {
 async function saveProgress(id, cfi, fraction, chapter) {
   const existing = await dbGet('meta', id)
   if (!existing) return
+  if (existing.lastCfi === cfi) return
   existing.lastCfi = cfi
   existing.fraction = fraction
   existing.chapter = chapter
   existing.updatedAt = Date.now()
+  existing.lastOpenedAt = existing.updatedAt
   await dbPut('meta', existing)
+  if (isDriveConfigured()) {
+    scheduleCloudPush(existing)
+  }
 }
 
 async function mountBook(file, bookId, savedMeta) {
   bookReady = false
+  allowAutoJump = true
+  isApplyingRemote = false
   if (view) {
     try { view.close() } catch {}
     view.remove()
@@ -435,7 +866,7 @@ async function mountBook(file, bookId, savedMeta) {
     progressLabel.textContent = `${pct}%`
     chapterLabel.textContent = chapter
 
-    if (bookReady && currentBookId && cfi) {
+    if (bookReady && !isApplyingRemote && currentBookId && cfi) {
       saveProgress(currentBookId, cfi, frac, chapter).catch(() => {})
     }
   })
@@ -477,29 +908,48 @@ async function importAndOpenBook(file) {
     closeOverlays()
     const id = makeBookId(file)
     const buffer = await file.arrayBuffer()
+    const mimeType = guessMimeType(file.name, file.type)
     const existingMeta = await dbGet('meta', id)
-    const fileCopy = new File([buffer], file.name, { type: file.type || 'application/epub+zip' })
+    const remoteProg = remoteProgressMap.get(id)
+    const remoteFile = remoteFiles.find(f => f.id === id)
 
-    const { title, author } = await mountBook(fileCopy, id, existingMeta)
-
-    await dbPut('files', {
+    let chosenMeta = existingMeta || {
       id,
-      fileName: file.name,
-      type: file.type || 'application/epub+zip',
-      data: buffer,
-    })
-
-    await dbPut('meta', {
-      id,
-      title,
-      author,
+      driveId: remoteFile?.driveId || '',
+      title: file.name,
+      author: '',
       fileName: file.name,
       size: file.size,
-      lastCfi: existingMeta?.lastCfi || null,
-      fraction: existingMeta?.fraction || 0,
-      chapter: existingMeta?.chapter || '',
-      updatedAt: Date.now(),
+      lastCfi: null,
+      fraction: 0,
+      chapter: '',
+      updatedAt: 0,
+      lastOpenedAt: Date.now(),
+    }
+
+    if (remoteProg?.lastCfi && (Number(remoteProg.updatedAt) || 0) > (Number(chosenMeta.updatedAt) || 0)) {
+      chosenMeta = {
+        ...chosenMeta,
+        lastCfi: remoteProg.lastCfi,
+        fraction: remoteProg.fraction || 0,
+        chapter: remoteProg.chapter || '',
+        updatedAt: remoteProg.updatedAt,
+      }
+    }
+
+    const fileCopy = new File([buffer], file.name, { type: mimeType })
+    const { title, author } = await mountBook(fileCopy, id, chosenMeta)
+
+    await dbPut('files', { id, fileName: file.name, type: mimeType, data: buffer })
+    await dbPut('meta', {
+      ...chosenMeta,
+      title,
+      author,
+      driveId: remoteFile?.driveId || chosenMeta.driveId || '',
+      lastOpenedAt: Date.now(),
     })
+
+    if (isDriveConfigured()) reconcileCurrentBookProgress().catch(() => {})
   } catch (err) {
     console.error(err)
     alert('Não foi possível abrir este arquivo. Aperte F12 e veja a aba Console.')
@@ -514,12 +964,13 @@ async function openStoredBook(id) {
       setLastBookId(null)
       return
     }
-    const file = new File([fileRecord.data], fileRecord.fileName, {
-      type: fileRecord.type || 'application/epub+zip',
-    })
+    const mimeType = guessMimeType(fileRecord.fileName, fileRecord.type)
+    const file = new File([fileRecord.data], fileRecord.fileName, { type: mimeType })
     await mountBook(file, id, meta)
-    meta.updatedAt = Date.now()
+
+    meta.lastOpenedAt = Date.now()
     await dbPut('meta', meta)
+    if (isDriveConfigured()) reconcileCurrentBookProgress().catch(() => {})
   } catch (err) {
     console.error(err)
     alert('Não foi possível reabrir este livro salvo. Aperte F12 e veja a aba Console.')
@@ -533,8 +984,12 @@ fileInput.addEventListener('change', e => {
   e.target.value = ''
 })
 
-prevBtn.addEventListener('click', () => view?.goLeft())
-nextBtn.addEventListener('click', () => view?.goRight())
+prevBtn.addEventListener('click', goPrev)
+nextBtn.addEventListener('click', goNext)
+
+syncToastBtn.addEventListener('click', () => {
+  if (typeof toastAction === 'function') toastAction()
+})
 
 layoutBtn.addEventListener('click', () => {
   settings.twoPages = !settings.twoPages
@@ -551,8 +1006,54 @@ tocCloseBtn.addEventListener('click', closeOverlays)
 libraryBtn.addEventListener('click', async () => {
   await renderLibrary()
   openOverlay(libraryModal)
+  if (isDriveConfigured()) syncWithDrive({ silent: true })
 })
 libraryCloseBtn.addEventListener('click', closeOverlays)
+
+syncBtn.addEventListener('click', () => syncWithDrive({ silent: false }))
+
+driveConfigBtn.addEventListener('click', () => {
+  const willOpen = driveConfigPanel.hidden
+  driveConfigPanel.hidden = !willOpen
+  if (willOpen) {
+    driveUrlInput.value = syncConfig.url
+    driveTokenInput.value = syncConfig.token
+    setDriveStatus(isDriveConfigured() ? 'Conectado.' : 'Cole a URL /exec e a chave secreta do script.')
+  }
+})
+
+driveSaveBtn.addEventListener('click', async () => {
+  const url = driveUrlInput.value.trim()
+  const token = driveTokenInput.value.trim()
+  if (!url || !token) {
+    setDriveStatus('Preencha a URL do Web App e a chave secreta.', true)
+    return
+  }
+  syncConfig = { url, token }
+  saveSyncConfig()
+  driveSaveBtn.disabled = true
+  try {
+    setDriveStatus('Testando conexão…')
+    const ping = await driveApi({ action: 'ping' })
+    setDriveStatus(`Conectado à pasta "${ping.folderName}"!`)
+    await syncWithDrive({ silent: false })
+  } catch (err) {
+    setDriveStatus(err.message || 'Não foi possível conectar.', true)
+  } finally {
+    driveSaveBtn.disabled = false
+  }
+})
+
+driveDisconnectBtn.addEventListener('click', async () => {
+  if (!confirm('Desconectar o Google Drive deste aparelho? Os livros já baixados continuarão aqui.')) return
+  syncConfig = { url: '', token: '' }
+  remoteFiles = []
+  remoteProgressMap = new Map()
+  saveSyncConfig()
+  setSyncStatus('')
+  setDriveStatus('Desconectado.')
+  await renderLibrary()
+})
 
 settingsBtn.addEventListener('click', () => {
   openOverlay(settingsPanel)
@@ -598,10 +1099,22 @@ fontIncBtn.addEventListener('click', () => {
 
 document.addEventListener('keydown', handleKeydown)
 
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') flushPendingPush(true)
+})
+window.addEventListener('pagehide', () => flushPendingPush(true))
+
 // ---------- Inicialização ----------
-applyThemeToUI()
-const lastId = getLastBookId()
-if (lastId) openStoredBook(lastId)
+async function init() {
+  applyThemeToUI()
+  updateDriveUI()
+  const lastId = getLastBookId()
+  if (lastId) await openStoredBook(lastId)
+  if (isDriveConfigured()) syncWithDrive({ silent: true })
+}
+
+init()
+
 // ---------- Modo offline (Service Worker) ----------
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
