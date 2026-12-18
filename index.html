@@ -1,26 +1,28 @@
 <!DOCTYPE html>
-<html lang="pt-BR">
+<html lang="pt-BR" data-theme="sepia">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>Leitor EPUB</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-left">
-      <label class="btn" for="file-input">Abrir EPUB</label>
-      <input id="file-input" type="file" accept=".epub,application/epub+zip,.mobi,.azw3,.fb2,.cbz" hidden>
+      <button id="library-btn" class="btn" type="button">Biblioteca</button>
+      <button id="toc-btn" class="btn btn-secondary" type="button" disabled>Sumário</button>
       <span id="book-title" class="book-title">Nenhum livro aberto</span>
     </div>
     <div class="topbar-right">
-      <button id="layout-btn" class="btn btn-secondary" type="button" disabled>Modo: 2 páginas</button>
+      <button id="layout-btn" class="btn btn-secondary" type="button" disabled>2 págs</button>
+      <button id="settings-btn" class="btn btn-secondary" type="button" aria-label="Ajustes de leitura">Aa</button>
     </div>
   </header>
 
   <main class="reader-area">
     <div id="welcome" class="welcome">
-      <p>Clique em <strong>Abrir EPUB</strong> para escolher um arquivo do seu aparelho.</p>
+      <p>Adicione um arquivo <strong>EPUB</strong> (ou MOBI, AZW3, FB2, CBZ) para começar a ler.</p>
+      <label id="welcome-open-btn" class="btn" for="file-input">Adicionar livro</label>
     </div>
     <div id="viewer-container" class="viewer-container"></div>
     <button id="prev-btn" class="nav-zone nav-prev" type="button" aria-label="Página anterior" hidden>&#8249;</button>
@@ -31,6 +33,68 @@
     <span id="chapter-label"></span>
     <span id="progress-label"></span>
   </footer>
+
+  <input id="file-input" type="file" accept=".epub,application/epub+zip,.mobi,.azw3,.fb2,.cbz" hidden>
+
+  <div id="backdrop" class="backdrop" hidden></div>
+
+  <aside id="toc-drawer" class="drawer" aria-label="Sumário" hidden>
+    <div class="panel-header">
+      <h2>Sumário</h2>
+      <button id="toc-close-btn" class="btn btn-secondary btn-icon" type="button" aria-label="Fechar sumário">&times;</button>
+    </div>
+    <div id="toc-list" class="toc-list"></div>
+  </aside>
+
+  <section id="library-modal" class="modal" aria-label="Biblioteca" hidden>
+    <div class="panel-header">
+      <h2>Biblioteca</h2>
+      <div class="panel-actions">
+        <label class="btn" for="file-input">+ Adicionar</label>
+        <button id="library-close-btn" class="btn btn-secondary btn-icon" type="button" aria-label="Fechar biblioteca">&times;</button>
+      </div>
+    </div>
+    <div id="library-list" class="library-list"></div>
+    <p class="library-note">Os livros ficam salvos apenas neste navegador.</p>
+  </section>
+
+  <section id="settings-panel" class="popover" aria-label="Ajustes de leitura" hidden>
+    <div class="setting-row">
+      <span class="setting-label">Tema</span>
+      <div id="theme-group" class="chip-group">
+        <button class="chip theme-swatch swatch-light" type="button" data-theme="light">Claro</button>
+        <button class="chip theme-swatch swatch-sepia" type="button" data-theme="sepia">Sépia</button>
+        <button class="chip theme-swatch swatch-dark" type="button" data-theme="dark">Escuro</button>
+      </div>
+    </div>
+
+    <div class="setting-row">
+      <span class="setting-label">Tamanho da letra</span>
+      <div class="stepper">
+        <button id="font-dec-btn" class="btn btn-secondary btn-sm" type="button" aria-label="Diminuir fonte">A−</button>
+        <span id="font-size-value" class="stepper-value">100%</span>
+        <button id="font-inc-btn" class="btn btn-secondary btn-sm" type="button" aria-label="Aumentar fonte">A+</button>
+      </div>
+    </div>
+
+    <div class="setting-row">
+      <span class="setting-label">Fonte</span>
+      <div id="font-family-group" class="chip-group">
+        <button class="chip" type="button" data-font="book">Do livro</button>
+        <button class="chip" type="button" data-font="serif">Serifa</button>
+        <button class="chip" type="button" data-font="sans">Sem serifa</button>
+      </div>
+    </div>
+
+    <div class="setting-row">
+      <span class="setting-label">Espaçamento</span>
+      <div id="line-height-group" class="chip-group">
+        <button class="chip" type="button" data-lh="1.35">Compacto</button>
+        <button class="chip" type="button" data-lh="1.6">Normal</button>
+        <button class="chip" type="button" data-lh="1.9">Amplo</button>
+      </div>
+    </div>
+  </section>
 
   <script type="module" src="app.js"></script>
 </body>
