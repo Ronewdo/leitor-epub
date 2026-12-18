@@ -28,8 +28,12 @@
 
   <main class="reader-area">
     <div id="welcome" class="welcome">
-      <p>Adicione um arquivo <strong>EPUB</strong> (ou MOBI, AZW3, FB2, CBZ) para começar a ler.</p>
+      <p>Adicione um arquivo <strong>EPUB</strong> ou conecte seu <strong>Google Drive</strong> na Biblioteca.</p>
       <label id="welcome-open-btn" class="btn" for="file-input">Adicionar livro</label>
+    </div>
+    <div id="sync-toast" class="sync-toast" hidden>
+      <span id="sync-toast-text"></span>
+      <button id="sync-toast-btn" class="btn btn-sm" type="button" hidden>Ir</button>
     </div>
     <div id="viewer-container" class="viewer-container"></div>
     <button id="prev-btn" class="nav-zone nav-prev" type="button" aria-label="Página anterior" hidden>&#8249;</button>
@@ -38,7 +42,10 @@
 
   <footer class="bottombar">
     <span id="chapter-label"></span>
-    <span id="progress-label"></span>
+    <div class="bottombar-right">
+      <span id="sync-status" class="sync-status"></span>
+      <span id="progress-label"></span>
+    </div>
   </footer>
 
   <input id="file-input" type="file" accept=".epub,application/epub+zip,.mobi,.azw3,.fb2,.cbz" hidden>
@@ -57,12 +64,29 @@
     <div class="panel-header">
       <h2>Biblioteca</h2>
       <div class="panel-actions">
-        <label class="btn" for="file-input">+ Adicionar</label>
+        <button id="sync-btn" class="btn btn-secondary btn-sm" type="button" hidden>Atualizar</button>
+        <button id="drive-config-btn" class="btn btn-secondary btn-sm" type="button">Drive</button>
+        <label class="btn btn-sm" for="file-input">+ Local</label>
         <button id="library-close-btn" class="btn btn-secondary btn-icon" type="button" aria-label="Fechar biblioteca">&times;</button>
       </div>
     </div>
+
+    <div id="drive-config-panel" class="drive-config" hidden>
+      <label class="field-label" for="drive-url-input">URL do App da Web (Apps Script)</label>
+      <input id="drive-url-input" class="field-input" type="url" placeholder="https://script.google.com/macros/s/.../exec" autocomplete="off">
+
+      <label class="field-label" for="drive-token-input">Chave secreta (SYNC_TOKEN)</label>
+      <input id="drive-token-input" class="field-input" type="password" placeholder="Sua senha configurada no script" autocomplete="off">
+
+      <div class="drive-config-actions">
+        <button id="drive-save-btn" class="btn btn-sm" type="button">Salvar e conectar</button>
+        <button id="drive-disconnect-btn" class="btn btn-danger btn-sm" type="button" hidden>Desconectar</button>
+      </div>
+      <p id="drive-config-status" class="drive-status"></p>
+    </div>
+
     <div id="library-list" class="library-list"></div>
-    <p class="library-note">Os livros ficam salvos apenas neste navegador.</p>
+    <p id="library-note" class="library-note">Livros abertos ficam salvos neste aparelho para leitura offline.</p>
   </section>
 
   <section id="settings-panel" class="popover" aria-label="Ajustes de leitura" hidden>
