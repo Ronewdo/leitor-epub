@@ -8,9 +8,9 @@ const SYNC_CONFIG_KEY = 'leitor-epub-sync-config'
 const SVG_NS = 'http://www.w3.org/2000/svg'
 
 const THEMES = {
-  light: { scheme: 'light', bg: '#ffffff', fg: '#1f2328', link: '#1a56b0' },
-  sepia: { scheme: 'light', bg: '#f4ecd8', fg: '#382e23', link: '#7c4a1d' },
-  dark:  { scheme: 'dark',  bg: '#18181b', fg: '#d9d6d0', link: '#8ab4f8' },
+  light: { scheme: 'light', bg: '#ffffff', fg: '#1f2328', link: '#1a56b0', markBg: 'rgba(250, 204, 21, 0.55)' },
+  sepia: { scheme: 'light', bg: '#f4ecd8', fg: '#382e23', link: '#7c4a1d', markBg: 'rgba(245, 158, 11, 0.42)' },
+  dark:  { scheme: 'dark',  bg: '#18181b', fg: '#d9d6d0', link: '#8ab4f8', markBg: 'rgba(251, 191, 36, 0.36)' },
 }
 
 const FONT_FAMILIES = {
@@ -99,7 +99,7 @@ let toastTimer = null
 let toastAction = null
 
 let markMode = false
-const loadedDocs = new Set()
+const loadedDocs = new Map() // doc -> section index
 let selTimer = null
 let pendingSelection = null
 
@@ -270,15 +270,64 @@ function hideToast() {
   toastAction = null
 }
 
-// ---------- Marcador exato (palavra / parágrafo) ----------
+// ---------- Marcador exato (grifo na página) ----------
+function supportsCssHighlight(doc) {
+  const win = doc?.defaultView
+  return Boolean(win?.CSS?.highlights && typeof win.Highlight === 'function')
+}
+
+function clearCssHighlightInDoc(doc) {
+  try {
+    doc?.defaultView?.CSS?.highlights?.delete('stop-mark')
+  } catch {}
+}
+
+function clearAllCssHighlights() {
+  for (const doc of loadedDocs.keys()) {
+    clearCssHighlightInDoc(doc)
+  }
+}
+
+function applyCssHighlightInDoc(doc, range) {
+  if (!supportsCssHighlight(doc) || !range || range.collapsed) return false
+  try {
+    const win = doc.defaultView
+    const cloned = range.cloneRange()
+    win.CSS.highlights.set('stop-mark', new win.Highlight(cloned))
+    return true
+  } catch (err) {
+    console.warn('Falha ao aplicar destaque CSS:', err)
+    return false
+  }
+}
+
+async function refreshCssStopHighlights() {
+  clearAllCssHighlights()
+  const cfi = currentStopMark?.cfi
+  if (!cfi || !view) return
+  try {
+    const resolved = await view.resolveNavigation(cfi)
+    if (!resolved) return
+    for (const [doc, idx] of loadedDocs.entries()) {
+      if (idx === resolved.index) {
+        const range = typeof resolved.anchor === 'function' ? resolved.anchor(doc) : null
+        if (range) applyCssHighlightInDoc(doc, range)
+      }
+    }
+  } catch (err) {
+    console.warn('Erro ao resolver posição do marcador:', err)
+  }
+}
+
 function drawStopMark(rects, options = {}) {
   const color = options.color || '#d97706'
-  const opacity = options.opacity ?? 0.3
+  const opacity = options.opacity ?? 0.34
   const g = document.createElementNS(SVG_NS, 'g')
-  if (!rects || !rects.length) return g
+  const list = Array.from(rects || [])
+  if (!list.length) return g
 
-  for (const r of rects) {
-    if (r.width <= 0 || r.height <= 0) continue
+  for (const r of list) {
+    if (!r || r.width <= 0 || r.height <= 0) continue
     const rect = document.createElementNS(SVG_NS, 'rect')
     rect.setAttribute('x', r.left)
     rect.setAttribute('y', r.top)
@@ -290,7 +339,7 @@ function drawStopMark(rects, options = {}) {
     g.appendChild(rect)
   }
 
-  const first = rects.find(r => r.height > 0)
+  const first = list.find(r => r && r.height > 0)
   if (first) {
     const barX = Math.max(0, first.left - 3)
     const bar = document.createElementNS(SVG_NS, 'rect')
@@ -410,12 +459,16 @@ function updateStopUI() {
 
 async function applyStopMarkAnnotation(oldCfi, newCfi) {
   if (!view) return
-  try {
-    if (oldCfi) await view.deleteAnnotation({ value: oldCfi })
-  } catch {}
-  try {
-    if (newCfi) await view.addAnnotation({ value: newCfi })
-  } catch {}
+  if (oldCfi) {
+    try { await view.deleteAnnotation({ value: oldCfi }) } catch (err) {
+      console.warn('Erro ao remover anotação anterior:', err)
+    }
+  }
+  if (newCfi) {
+    try { await view.addAnnotation({ value: newCfi }) } catch (err) {
+      console.warn('Erro ao desenhar anotação:', err)
+    }
+  }
 }
 
 function hideSelectionPill() {
@@ -427,7 +480,7 @@ function setMarkMode(active) {
   markMode = Boolean(active)
   markBtn.classList.toggle('btn-active', markMode)
   markBtn.textContent = markMode ? 'Cancelar' : 'Marcar'
-  for (const doc of loadedDocs) {
+  for (const doc of loadedDocs.keys()) {
     try { doc.documentElement.style.cursor = markMode ? 'crosshair' : '' } catch {}
   }
   if (markMode) {
@@ -441,13 +494,16 @@ function setMarkMode(active) {
 async function setStopMarkFromRange(index, range, doc) {
   if (!view || !currentBookId || !range) return
   try {
-    const cfi = view.getCFI(index, range)
+    const clonedRange = range.cloneRange()
+    const cfi = view.getCFI(index, clonedRange)
     if (!cfi) return
-    const text = extractSnippet(range)
+    const text = extractSnippet(clonedRange)
     const now = Date.now()
     const prevCfi = currentStopMark?.cfi || ''
 
     currentStopMark = { cfi, text, updatedAt: now }
+    clearAllCssHighlights()
+    applyCssHighlightInDoc(doc, clonedRange)
     await applyStopMarkAnnotation(prevCfi, cfi)
     updateStopUI()
 
@@ -483,6 +539,7 @@ async function clearStopMark() {
   const prevCfi = currentStopMark.cfi
   const now = Date.now()
   currentStopMark = null
+  clearAllCssHighlights()
   await applyStopMarkAnnotation(prevCfi, '')
   updateStopUI()
 
@@ -508,6 +565,7 @@ async function jumpToStopMark() {
   isApplyingRemote = true
   try {
     await view.goTo(currentStopMark.cfi)
+    await refreshCssStopHighlights()
   } catch (err) {
     console.warn('Erro ao ir ao marcador:', err)
   } finally {
@@ -649,6 +707,7 @@ async function reconcileCurrentBookProgress() {
       ? { cfi: local.stopCfi, text: local.stopText, updatedAt: remoteStopTs }
       : null
     await applyStopMarkAnnotation(prevCfi, currentStopMark?.cfi || '')
+    await refreshCssStopHighlights()
     updateStopUI()
 
     if (local.stopCfi && local.stopCfi !== prevCfi) {
@@ -836,6 +895,10 @@ function buildReaderStyles() {
     a, a * {
       color: ${t.link} !important;
     }
+    ::highlight(stop-mark) {
+      background-color: ${t.markBg};
+      color: inherit;
+    }
   `
 }
 
@@ -870,6 +933,7 @@ function applyReaderStyles() {
   }
   if (currentStopMark?.cfi) {
     applyStopMarkAnnotation(currentStopMark.cfi, currentStopMark.cfi)
+    refreshCssStopHighlights()
   }
 }
 
@@ -1058,6 +1122,7 @@ async function renderLibrary() {
 function resetReader() {
   setMarkMode(false)
   hideSelectionPill()
+  clearAllCssHighlights()
   loadedDocs.clear()
   bookReady = false
   allowAutoJump = false
@@ -1118,9 +1183,12 @@ const handleKeydown = e => {
 }
 
 function attachDocEvents(doc, index) {
-  loadedDocs.add(doc)
+  loadedDocs.set(doc, index)
   if (markMode) {
     try { doc.documentElement.style.cursor = 'crosshair' } catch {}
+  }
+  if (currentStopMark?.cfi) {
+    refreshCssStopHighlights()
   }
 
   doc.addEventListener('keydown', handleKeydown)
@@ -1206,6 +1274,7 @@ async function saveProgress(id, cfi, fraction, chapter) {
 async function mountBook(file, bookId, savedMeta) {
   setMarkMode(false)
   hideSelectionPill()
+  clearAllCssHighlights()
   loadedDocs.clear()
   bookReady = false
   allowAutoJump = true
@@ -1234,9 +1303,13 @@ async function mountBook(file, bookId, savedMeta) {
   })
 
   view.addEventListener('draw-annotation', e => {
-    const { draw } = e.detail
+    const { draw, annotation, doc, range } = e.detail
     const color = settings.theme === 'dark' ? '#fbbf24' : '#d97706'
-    const opacity = settings.theme === 'dark' ? 0.34 : 0.28
+    let hasCss = false
+    if (doc && range && (!annotation?.value || annotation.value === currentStopMark?.cfi)) {
+      hasCss = applyCssHighlightInDoc(doc, range)
+    }
+    const opacity = hasCss ? 0.001 : (settings.theme === 'dark' ? 0.36 : 0.3)
     draw(drawStopMark, { color, opacity })
   })
 
@@ -1247,8 +1320,11 @@ async function mountBook(file, bookId, savedMeta) {
       const resolved = await view.resolveNavigation(cfi)
       if (resolved?.index === e.detail.index) {
         await view.addAnnotation({ value: cfi })
+        await refreshCssStopHighlights()
       }
-    } catch {}
+    } catch (err) {
+      console.warn('Erro ao restaurar marcador na página:', err)
+    }
   })
 
   view.addEventListener('show-annotation', () => {
@@ -1312,6 +1388,7 @@ async function mountBook(file, bookId, savedMeta) {
 
   if (currentStopMark?.cfi) {
     await applyStopMarkAnnotation('', currentStopMark.cfi)
+    await refreshCssStopHighlights()
   }
 
   return { title, author }
