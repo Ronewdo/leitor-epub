@@ -21,6 +21,7 @@
       <span id="book-title" class="book-title">Nenhum livro aberto</span>
     </div>
     <div class="topbar-right">
+      <button id="mark-btn" class="btn btn-secondary" type="button" title="Marcar ponto onde parei" disabled>Marcar</button>
       <button id="layout-btn" class="btn btn-secondary" type="button" disabled>2 págs</button>
       <button id="settings-btn" class="btn btn-secondary" type="button" aria-label="Ajustes de leitura">Aa</button>
     </div>
@@ -35,6 +36,7 @@
       <span id="sync-toast-text"></span>
       <button id="sync-toast-btn" class="btn btn-sm" type="button" hidden>Ir</button>
     </div>
+    <button id="mark-sel-btn" class="mark-float-btn" type="button" hidden>Marcar ponto aqui</button>
     <div id="viewer-container" class="viewer-container"></div>
     <button id="prev-btn" class="nav-zone nav-prev" type="button" aria-label="Página anterior" hidden>&#8249;</button>
     <button id="next-btn" class="nav-zone nav-next" type="button" aria-label="Próxima página" hidden>&#8250;</button>
@@ -42,6 +44,10 @@
 
   <footer class="bottombar">
     <span id="chapter-label"></span>
+    <div id="stop-chip-wrap" class="stop-chip-wrap" hidden>
+      <button id="stop-jump-btn" class="stop-chip" type="button" title="Voltar ao ponto marcado"></button>
+      <button id="stop-clear-btn" class="stop-clear" type="button" aria-label="Remover marcador" title="Remover marcador">&times;</button>
+    </div>
     <div class="bottombar-right">
       <span id="sync-status" class="sync-status"></span>
       <span id="progress-label"></span>
