@@ -1,4 +1,4 @@
-const CACHE_NAME = 'leitor-epub-v4'
+const CACHE_NAME = 'leitor-epub-v5'
 const CORE_ASSETS = [
   './',
   './index.html',
