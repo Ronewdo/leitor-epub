@@ -5,6 +5,7 @@ const DB_VERSION = 1
 const SETTINGS_KEY = 'leitor-epub-settings'
 const LAST_BOOK_KEY = 'leitor-epub-last-book'
 const SYNC_CONFIG_KEY = 'leitor-epub-sync-config'
+const SVG_NS = 'http://www.w3.org/2000/svg'
 
 const THEMES = {
   light: { scheme: 'light', bg: '#ffffff', fg: '#1f2328', link: '#1a56b0' },
@@ -31,6 +32,7 @@ const fileInput = document.getElementById('file-input')
 const libraryBtn = document.getElementById('library-btn')
 const tocBtn = document.getElementById('toc-btn')
 const bookTitle = document.getElementById('book-title')
+const markBtn = document.getElementById('mark-btn')
 const layoutBtn = document.getElementById('layout-btn')
 const settingsBtn = document.getElementById('settings-btn')
 const welcome = document.getElementById('welcome')
@@ -38,12 +40,16 @@ const viewerContainer = document.getElementById('viewer-container')
 const prevBtn = document.getElementById('prev-btn')
 const nextBtn = document.getElementById('next-btn')
 const chapterLabel = document.getElementById('chapter-label')
+const stopChipWrap = document.getElementById('stop-chip-wrap')
+const stopJumpBtn = document.getElementById('stop-jump-btn')
+const stopClearBtn = document.getElementById('stop-clear-btn')
 const syncStatusEl = document.getElementById('sync-status')
 const progressLabel = document.getElementById('progress-label')
 
 const syncToast = document.getElementById('sync-toast')
 const syncToastText = document.getElementById('sync-toast-text')
 const syncToastBtn = document.getElementById('sync-toast-btn')
+const markSelBtn = document.getElementById('mark-sel-btn')
 
 const backdrop = document.getElementById('backdrop')
 const tocDrawer = document.getElementById('toc-drawer')
@@ -75,6 +81,7 @@ const lineHeightGroup = document.getElementById('line-height-group')
 let view = null
 let currentBookId = null
 let currentTocHref = null
+let currentStopMark = null // { cfi, text, updatedAt }
 let bookReady = false
 let dbPromise = null
 let settings = loadSettings()
@@ -90,6 +97,11 @@ let pushTimer = null
 let pendingPushMeta = null
 let toastTimer = null
 let toastAction = null
+
+let markMode = false
+const loadedDocs = new Set()
+let selTimer = null
+let pendingSelection = null
 
 // ---------- Preferências (localStorage) ----------
 function loadSettings() {
@@ -258,6 +270,251 @@ function hideToast() {
   toastAction = null
 }
 
+// ---------- Marcador exato (palavra / parágrafo) ----------
+function drawStopMark(rects, options = {}) {
+  const color = options.color || '#d97706'
+  const opacity = options.opacity ?? 0.3
+  const g = document.createElementNS(SVG_NS, 'g')
+  if (!rects || !rects.length) return g
+
+  for (const r of rects) {
+    if (r.width <= 0 || r.height <= 0) continue
+    const rect = document.createElementNS(SVG_NS, 'rect')
+    rect.setAttribute('x', r.left)
+    rect.setAttribute('y', r.top)
+    rect.setAttribute('width', r.width)
+    rect.setAttribute('height', r.height)
+    rect.setAttribute('rx', 2)
+    rect.setAttribute('fill', color)
+    rect.setAttribute('fill-opacity', opacity)
+    g.appendChild(rect)
+  }
+
+  const first = rects.find(r => r.height > 0)
+  if (first) {
+    const barX = Math.max(0, first.left - 3)
+    const bar = document.createElementNS(SVG_NS, 'rect')
+    bar.setAttribute('x', barX)
+    bar.setAttribute('y', Math.max(0, first.top - 1))
+    bar.setAttribute('width', 3)
+    bar.setAttribute('height', first.height + 2)
+    bar.setAttribute('rx', 1.5)
+    bar.setAttribute('fill', color)
+
+    const dot = document.createElementNS(SVG_NS, 'circle')
+    dot.setAttribute('cx', barX + 1.5)
+    dot.setAttribute('cy', Math.max(4, first.top - 2))
+    dot.setAttribute('r', 3.5)
+    dot.setAttribute('fill', color)
+
+    g.append(bar, dot)
+  }
+
+  return g
+}
+
+function getCaretRangeAtPoint(doc, x, y) {
+  if (typeof doc.caretRangeFromPoint === 'function') {
+    return doc.caretRangeFromPoint(x, y)
+  }
+  if (typeof doc.caretPositionFromPoint === 'function') {
+    const pos = doc.caretPositionFromPoint(x, y)
+    if (!pos?.offsetNode) return null
+    const r = doc.createRange()
+    r.setStart(pos.offsetNode, pos.offset)
+    r.collapse(true)
+    return r
+  }
+  return null
+}
+
+function expandRangeToWord(doc, baseRange) {
+  if (!baseRange) return null
+  const node = baseRange.startContainer
+  if (!node || node.nodeType !== Node.TEXT_NODE) return null
+  const text = node.textContent || ''
+  if (!text.trim()) return null
+
+  let start = baseRange.startOffset
+  let end = baseRange.startOffset
+  if (start >= text.length) start = Math.max(0, text.length - 1)
+  end = start
+
+  const isWordChar = ch => ch && /[\p{L}\p{N}'’\-]/u.test(ch)
+  if (!isWordChar(text[start]) && start > 0 && isWordChar(text[start - 1])) {
+    start--
+    end = start
+  } else if (!isWordChar(text[start]) && start < text.length - 1 && isWordChar(text[start + 1])) {
+    start++
+    end = start
+  }
+
+  while (start > 0 && isWordChar(text[start - 1])) start--
+  while (end < text.length && isWordChar(text[end])) end++
+
+  if (end <= start) return null
+  const wordRange = doc.createRange()
+  wordRange.setStart(node, start)
+  wordRange.setEnd(node, end)
+  return wordRange
+}
+
+function findFirstTextRangeInElement(doc, el) {
+  if (!el) return null
+  const walker = doc.createTreeWalker(el, NodeFilter.SHOW_TEXT)
+  let node
+  while ((node = walker.nextNode())) {
+    const txt = node.textContent || ''
+    const match = txt.match(/[^\s]+/)
+    if (match) {
+      const start = txt.indexOf(match[0])
+      const r = doc.createRange()
+      r.setStart(node, start)
+      r.setEnd(node, Math.min(txt.length, start + match[0].length))
+      return r
+    }
+  }
+  return null
+}
+
+function getTargetRangeFromClick(doc, e) {
+  const caret = getCaretRangeAtPoint(doc, e.clientX, e.clientY)
+  const wordRange = expandRangeToWord(doc, caret)
+  if (wordRange) return wordRange
+  const el = doc.elementFromPoint(e.clientX, e.clientY) || e.target
+  return findFirstTextRangeInElement(doc, el)
+}
+
+function extractSnippet(range) {
+  let text = range.toString().replace(/\s+/g, ' ').trim()
+  if (text.length < 18 && range.startContainer.nodeType === Node.TEXT_NODE) {
+    const full = range.startContainer.textContent || ''
+    const s = Math.max(0, range.startOffset - 10)
+    const e = Math.min(full.length, range.endOffset + 32)
+    const snippet = full.slice(s, e).replace(/\s+/g, ' ').trim()
+    if (snippet.length > text.length) {
+      text = (s > 0 ? '…' : '') + snippet + (e < full.length ? '…' : '')
+    }
+  }
+  return text.length > 52 ? text.slice(0, 49) + '…' : text
+}
+
+function updateStopUI() {
+  if (currentStopMark?.cfi) {
+    stopJumpBtn.textContent = currentStopMark.text ? `"${currentStopMark.text}"` : 'Ponto marcado'
+    stopChipWrap.hidden = false
+  } else {
+    stopChipWrap.hidden = true
+  }
+}
+
+async function applyStopMarkAnnotation(oldCfi, newCfi) {
+  if (!view) return
+  try {
+    if (oldCfi) await view.deleteAnnotation({ value: oldCfi })
+  } catch {}
+  try {
+    if (newCfi) await view.addAnnotation({ value: newCfi })
+  } catch {}
+}
+
+function hideSelectionPill() {
+  pendingSelection = null
+  markSelBtn.hidden = true
+}
+
+function setMarkMode(active) {
+  markMode = Boolean(active)
+  markBtn.classList.toggle('btn-active', markMode)
+  markBtn.textContent = markMode ? 'Cancelar' : 'Marcar'
+  for (const doc of loadedDocs) {
+    try { doc.documentElement.style.cursor = markMode ? 'crosshair' : '' } catch {}
+  }
+  if (markMode) {
+    hideSelectionPill()
+    showToast('Toque na palavra ou linha onde parou.', '', null, 0)
+  } else if (syncToastText.textContent === 'Toque na palavra ou linha onde parou.') {
+    hideToast()
+  }
+}
+
+async function setStopMarkFromRange(index, range, doc) {
+  if (!view || !currentBookId || !range) return
+  try {
+    const cfi = view.getCFI(index, range)
+    if (!cfi) return
+    const text = extractSnippet(range)
+    const now = Date.now()
+    const prevCfi = currentStopMark?.cfi || ''
+
+    currentStopMark = { cfi, text, updatedAt: now }
+    await applyStopMarkAnnotation(prevCfi, cfi)
+    updateStopUI()
+
+    try { doc?.getSelection?.()?.removeAllRanges() } catch {}
+    hideSelectionPill()
+
+    const existing = await dbGet('meta', currentBookId)
+    if (existing) {
+      existing.stopCfi = cfi
+      existing.stopText = text
+      existing.stopUpdatedAt = now
+      existing.lastCfi = cfi
+      existing.updatedAt = now
+      existing.lastOpenedAt = now
+      await dbPut('meta', existing)
+
+      if (isDriveConfigured()) {
+        clearTimeout(pushTimer)
+        pendingPushMeta = null
+        pushProgressNow(existing)
+      }
+    }
+
+    showToast(text ? `Marcado: "${text}"` : 'Ponto marcado.', '', null, 3000)
+  } catch (err) {
+    console.error('Erro ao marcar ponto:', err)
+    showToast('Não foi possível marcar este trecho.', '', null, 3000)
+  }
+}
+
+async function clearStopMark() {
+  if (!currentBookId || !currentStopMark?.cfi) return
+  const prevCfi = currentStopMark.cfi
+  const now = Date.now()
+  currentStopMark = null
+  await applyStopMarkAnnotation(prevCfi, '')
+  updateStopUI()
+
+  const existing = await dbGet('meta', currentBookId)
+  if (existing) {
+    existing.stopCfi = ''
+    existing.stopText = ''
+    existing.stopUpdatedAt = now
+    await dbPut('meta', existing)
+
+    if (isDriveConfigured()) {
+      clearTimeout(pushTimer)
+      pendingPushMeta = null
+      pushProgressNow(existing)
+    }
+  }
+  showToast('Marcador removido.', '', null, 2500)
+}
+
+async function jumpToStopMark() {
+  if (!view || !currentStopMark?.cfi) return
+  allowAutoJump = false
+  isApplyingRemote = true
+  try {
+    await view.goTo(currentStopMark.cfi)
+  } catch (err) {
+    console.warn('Erro ao ir ao marcador:', err)
+  } finally {
+    setTimeout(() => { isApplyingRemote = false }, 700)
+  }
+}
+
 // ---------- API Google Drive (Apps Script) ----------
 function updateDriveUI() {
   const configured = isDriveConfigured()
@@ -296,7 +553,7 @@ async function driveApi(payload, { keepalive = false } = {}) {
 }
 
 async function pushProgressNow(meta, { keepalive = false } = {}) {
-  if (!isDriveConfigured() || !meta?.id || !meta?.lastCfi) return
+  if (!isDriveConfigured() || !meta?.id || (!meta?.lastCfi && !meta?.stopUpdatedAt)) return
   try {
     setSyncStatus('Salvando…')
     const data = await driveApi({
@@ -307,10 +564,13 @@ async function pushProgressNow(meta, { keepalive = false } = {}) {
         fileName: meta.fileName || '',
         title: meta.title || '',
         author: meta.author || '',
-        lastCfi: meta.lastCfi,
+        lastCfi: meta.lastCfi || '',
         fraction: meta.fraction || 0,
         chapter: meta.chapter || '',
         updatedAt: meta.updatedAt || Date.now(),
+        stopCfi: meta.stopCfi || '',
+        stopText: meta.stopText || '',
+        stopUpdatedAt: meta.stopUpdatedAt || 0,
       },
     }, { keepalive })
 
@@ -374,8 +634,44 @@ async function reconcileCurrentBookProgress() {
 
   const localTs = Number(local.updatedAt) || 0
   const remoteTs = Number(remote?.updatedAt) || 0
+  const localStopTs = Number(local.stopUpdatedAt) || 0
+  const remoteStopTs = Number(remote?.stopUpdatedAt) || 0
 
-  if (remote?.lastCfi && remoteTs > localTs + 2000 && remote.lastCfi !== local.lastCfi) {
+  let jumpedToRemoteStop = false
+  if (remote && remoteStopTs > localStopTs) {
+    const prevCfi = currentStopMark?.cfi || ''
+    local.stopCfi = remote.stopCfi || ''
+    local.stopText = remote.stopText || ''
+    local.stopUpdatedAt = remoteStopTs
+    await dbPut('meta', local)
+
+    currentStopMark = local.stopCfi
+      ? { cfi: local.stopCfi, text: local.stopText, updatedAt: remoteStopTs }
+      : null
+    await applyStopMarkAnnotation(prevCfi, currentStopMark?.cfi || '')
+    updateStopUI()
+
+    if (local.stopCfi && local.stopCfi !== prevCfi) {
+      jumpedToRemoteStop = true
+      if (allowAutoJump) {
+        isApplyingRemote = true
+        try {
+          await view.goTo(local.stopCfi)
+          showToast('Sincronizado no ponto marcado')
+        } catch {} finally {
+          setTimeout(() => { isApplyingRemote = false }, 700)
+        }
+      } else {
+        const snippet = local.stopText ? `"${local.stopText}"` : 'ponto marcado'
+        showToast(`Outro aparelho marcou: ${snippet}`, 'Ir', () => {
+          hideToast()
+          jumpToStopMark()
+        }, 10000)
+      }
+    }
+  }
+
+  if (!jumpedToRemoteStop && remote?.lastCfi && remoteTs > localTs + 2000 && remote.lastCfi !== local.lastCfi) {
     if (allowAutoJump) {
       await applyRemoteLocation(currentBookId, remote)
     } else {
@@ -390,7 +686,7 @@ async function reconcileCurrentBookProgress() {
         10000
       )
     }
-  } else if (local.lastCfi && localTs > remoteTs + 2000) {
+  } else if ((local.lastCfi && localTs > remoteTs + 2000) || localStopTs > remoteStopTs) {
     await pushProgressNow(local)
   }
 }
@@ -410,7 +706,6 @@ async function syncWithDrive({ silent = false } = {}) {
       if (p?.id) remoteProgressMap.set(p.id, p)
     }
 
-    // Associa driveId em livros locais já existentes
     const localItems = await dbGetAll('meta')
     const remoteById = new Map(remoteFiles.map(f => [f.id, f]))
     for (const item of localItems) {
@@ -436,6 +731,28 @@ async function syncWithDrive({ silent = false } = {}) {
     isSyncing = false
     syncBtn.disabled = false
   }
+}
+
+function mergeRemoteIntoMeta(baseMeta, remoteProg) {
+  let merged = { ...baseMeta }
+  if (remoteProg?.lastCfi && (Number(remoteProg.updatedAt) || 0) > (Number(merged.updatedAt) || 0)) {
+    merged = {
+      ...merged,
+      lastCfi: remoteProg.lastCfi,
+      fraction: remoteProg.fraction || 0,
+      chapter: remoteProg.chapter || '',
+      updatedAt: Number(remoteProg.updatedAt) || 0,
+    }
+  }
+  if (remoteProg && (Number(remoteProg.stopUpdatedAt) || 0) > (Number(merged.stopUpdatedAt) || 0)) {
+    merged = {
+      ...merged,
+      stopCfi: remoteProg.stopCfi || '',
+      stopText: remoteProg.stopText || '',
+      stopUpdatedAt: Number(remoteProg.stopUpdatedAt) || 0,
+    }
+  }
+  return merged
 }
 
 async function downloadAndOpenDriveBook(entry) {
@@ -465,24 +782,17 @@ async function downloadAndOpenDriveBook(entry) {
       fraction: 0,
       chapter: '',
       updatedAt: 0,
+      stopCfi: '',
+      stopText: '',
+      stopUpdatedAt: 0,
       lastOpenedAt: Date.now(),
     }
 
-    if (remoteProg?.lastCfi && (Number(remoteProg.updatedAt) || 0) > (Number(chosenMeta.updatedAt) || 0)) {
-      chosenMeta = {
-        ...chosenMeta,
-        driveId: data.driveId,
-        lastCfi: remoteProg.lastCfi,
-        fraction: remoteProg.fraction || 0,
-        chapter: remoteProg.chapter || '',
-        updatedAt: remoteProg.updatedAt,
-      }
-    } else {
-      chosenMeta.driveId = data.driveId
-    }
+    chosenMeta = mergeRemoteIntoMeta(chosenMeta, remoteProg)
+    chosenMeta.driveId = data.driveId
+    chosenMeta.lastOpenedAt = Date.now()
 
     await dbPut('files', { id, fileName: data.fileName, type: mimeType, data: buffer })
-    chosenMeta.lastOpenedAt = Date.now()
     await dbPut('meta', chosenMeta)
 
     hideToast()
@@ -557,6 +867,9 @@ function applyReaderStyles() {
   applyThemeToUI()
   if (view?.renderer?.setStyles) {
     view.renderer.setStyles(buildReaderStyles())
+  }
+  if (currentStopMark?.cfi) {
+    applyStopMarkAnnotation(currentStopMark.cfi, currentStopMark.cfi)
   }
 }
 
@@ -743,6 +1056,9 @@ async function renderLibrary() {
 
 // ---------- Leitor ----------
 function resetReader() {
+  setMarkMode(false)
+  hideSelectionPill()
+  loadedDocs.clear()
   bookReady = false
   allowAutoJump = false
   isApplyingRemote = false
@@ -756,6 +1072,8 @@ function resetReader() {
   }
   currentBookId = null
   currentTocHref = null
+  currentStopMark = null
+  updateStopUI()
   setLastBookId(null)
   bookTitle.textContent = 'Nenhum livro aberto'
   document.title = 'Leitor EPUB'
@@ -765,23 +1083,27 @@ function resetReader() {
   prevBtn.hidden = true
   nextBtn.hidden = true
   tocBtn.disabled = true
+  markBtn.disabled = true
   layoutBtn.disabled = true
 }
 
 const goPrev = () => {
   allowAutoJump = false
   isApplyingRemote = false
+  hideSelectionPill()
   view?.goLeft()
 }
 
 const goNext = () => {
   allowAutoJump = false
   isApplyingRemote = false
+  hideSelectionPill()
   view?.goRight()
 }
 
 const handleKeydown = e => {
   if (e.key === 'Escape') {
+    if (markMode) setMarkMode(false)
     closeOverlays()
     return
   }
@@ -795,8 +1117,52 @@ const handleKeydown = e => {
   }
 }
 
-function attachDocEvents(doc) {
+function attachDocEvents(doc, index) {
+  loadedDocs.add(doc)
+  if (markMode) {
+    try { doc.documentElement.style.cursor = 'crosshair' } catch {}
+  }
+
   doc.addEventListener('keydown', handleKeydown)
+
+  doc.addEventListener('click', e => {
+    if (!markMode) return
+    e.preventDefault()
+    e.stopPropagation()
+
+    const sel = doc.getSelection?.()
+    let range = null
+    if (sel && !sel.isCollapsed && sel.rangeCount && sel.toString().trim()) {
+      range = sel.getRangeAt(0).cloneRange()
+    } else {
+      range = getTargetRangeFromClick(doc, e)
+    }
+
+    if (!range) {
+      showToast('Toque diretamente sobre uma palavra do texto.', '', null, 2500)
+      return
+    }
+
+    setMarkMode(false)
+    setStopMarkFromRange(index, range, doc)
+  }, true)
+
+  doc.addEventListener('selectionchange', () => {
+    clearTimeout(selTimer)
+    selTimer = setTimeout(() => {
+      if (markMode) {
+        hideSelectionPill()
+        return
+      }
+      const sel = doc.getSelection?.()
+      if (!sel || sel.isCollapsed || !sel.rangeCount || !sel.toString().trim()) {
+        hideSelectionPill()
+        return
+      }
+      pendingSelection = { doc, index, range: sel.getRangeAt(0).cloneRange() }
+      markSelBtn.hidden = false
+    }, 250)
+  })
 
   let startX = 0
   let startY = 0
@@ -810,7 +1176,7 @@ function attachDocEvents(doc) {
   }, { passive: true })
 
   doc.addEventListener('touchend', e => {
-    if (!view || e.changedTouches.length !== 1) return
+    if (!view || markMode || e.changedTouches.length !== 1) return
     const dx = e.changedTouches[0].clientX - startX
     const dy = e.changedTouches[0].clientY - startY
     const dt = Date.now() - startTime
@@ -838,6 +1204,9 @@ async function saveProgress(id, cfi, fraction, chapter) {
 }
 
 async function mountBook(file, bookId, savedMeta) {
+  setMarkMode(false)
+  hideSelectionPill()
+  loadedDocs.clear()
   bookReady = false
   allowAutoJump = true
   isApplyingRemote = false
@@ -846,6 +1215,14 @@ async function mountBook(file, bookId, savedMeta) {
     view.remove()
   }
 
+  currentStopMark = savedMeta?.stopCfi
+    ? {
+        cfi: savedMeta.stopCfi,
+        text: savedMeta.stopText || '',
+        updatedAt: Number(savedMeta.stopUpdatedAt) || 0,
+      }
+    : null
+
   view = document.createElement('foliate-view')
   viewerContainer.innerHTML = ''
   viewerContainer.appendChild(view)
@@ -853,7 +1230,34 @@ async function mountBook(file, bookId, savedMeta) {
   await view.open(file)
 
   view.addEventListener('load', e => {
-    attachDocEvents(e.detail.doc)
+    attachDocEvents(e.detail.doc, e.detail.index)
+  })
+
+  view.addEventListener('draw-annotation', e => {
+    const { draw } = e.detail
+    const color = settings.theme === 'dark' ? '#fbbf24' : '#d97706'
+    const opacity = settings.theme === 'dark' ? 0.34 : 0.28
+    draw(drawStopMark, { color, opacity })
+  })
+
+  view.addEventListener('create-overlay', async e => {
+    const cfi = currentStopMark?.cfi
+    if (!cfi || !view) return
+    try {
+      const resolved = await view.resolveNavigation(cfi)
+      if (resolved?.index === e.detail.index) {
+        await view.addAnnotation({ value: cfi })
+      }
+    } catch {}
+  })
+
+  view.addEventListener('show-annotation', () => {
+    if (!currentStopMark?.cfi || markMode) return
+    const label = currentStopMark.text ? `Ponto marcado: "${currentStopMark.text}"` : 'Ponto marcado aqui'
+    showToast(label, 'Remover', () => {
+      hideToast()
+      clearStopMark()
+    }, 6000)
   })
 
   view.addEventListener('relocate', e => {
@@ -874,9 +1278,13 @@ async function mountBook(file, bookId, savedMeta) {
   applyLayout()
   applyReaderStyles()
 
-  if (savedMeta?.lastCfi) {
+  const hasNewerStop = savedMeta?.stopCfi &&
+    (Number(savedMeta.stopUpdatedAt) || 0) >= (Number(savedMeta.updatedAt) || 0) - 2000
+  const startCfi = hasNewerStop ? savedMeta.stopCfi : savedMeta?.lastCfi
+
+  if (startCfi) {
     try {
-      await view.init({ lastLocation: savedMeta.lastCfi })
+      await view.init({ lastLocation: startCfi })
     } catch {
       await view.init({ showTextStart: false })
     }
@@ -890,6 +1298,7 @@ async function mountBook(file, bookId, savedMeta) {
   currentBookId = bookId
   bookReady = true
   setLastBookId(bookId)
+  updateStopUI()
 
   bookTitle.textContent = title
   document.title = title
@@ -898,7 +1307,12 @@ async function mountBook(file, bookId, savedMeta) {
   prevBtn.hidden = false
   nextBtn.hidden = false
   tocBtn.disabled = false
+  markBtn.disabled = false
   layoutBtn.disabled = false
+
+  if (currentStopMark?.cfi) {
+    await applyStopMarkAnnotation('', currentStopMark.cfi)
+  }
 
   return { title, author }
 }
@@ -924,18 +1338,13 @@ async function importAndOpenBook(file) {
       fraction: 0,
       chapter: '',
       updatedAt: 0,
+      stopCfi: '',
+      stopText: '',
+      stopUpdatedAt: 0,
       lastOpenedAt: Date.now(),
     }
 
-    if (remoteProg?.lastCfi && (Number(remoteProg.updatedAt) || 0) > (Number(chosenMeta.updatedAt) || 0)) {
-      chosenMeta = {
-        ...chosenMeta,
-        lastCfi: remoteProg.lastCfi,
-        fraction: remoteProg.fraction || 0,
-        chapter: remoteProg.chapter || '',
-        updatedAt: remoteProg.updatedAt,
-      }
-    }
+    chosenMeta = mergeRemoteIntoMeta(chosenMeta, remoteProg)
 
     const fileCopy = new File([buffer], file.name, { type: mimeType })
     const { title, author } = await mountBook(fileCopy, id, chosenMeta)
@@ -986,6 +1395,26 @@ fileInput.addEventListener('change', e => {
 
 prevBtn.addEventListener('click', goPrev)
 nextBtn.addEventListener('click', goNext)
+
+markBtn.addEventListener('click', () => {
+  if (!view || !currentBookId) return
+  if (pendingSelection?.range) {
+    const { index, range, doc } = pendingSelection
+    setStopMarkFromRange(index, range, doc)
+    return
+  }
+  setMarkMode(!markMode)
+})
+
+markSelBtn.addEventListener('mousedown', e => e.preventDefault())
+markSelBtn.addEventListener('click', () => {
+  if (!pendingSelection?.range) return
+  const { index, range, doc } = pendingSelection
+  setStopMarkFromRange(index, range, doc)
+})
+
+stopJumpBtn.addEventListener('click', jumpToStopMark)
+stopClearBtn.addEventListener('click', clearStopMark)
 
 syncToastBtn.addEventListener('click', () => {
   if (typeof toastAction === 'function') toastAction()
